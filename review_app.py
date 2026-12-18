@@ -1227,6 +1227,87 @@ def delete_capa_action(conn, capa_action_id):
     conn.commit()
 
 
+def delete_card_permanently(conn, submission_id):
+    """XÓA VĨNH VIỄN toàn bộ 1 thẻ (complaint + mọi bảng con + dòng supplier_submissions nếu có).
+    submission_id có thể là uuid (đơn NCC tự khai báo) hoặc 'legacy:<complaint_id>' (complaint nhập tay).
+    Dashboard và file Excel đều dựng từ DB nên xóa xong là biến mất khỏi cả hai. Chạy trong 1
+    transaction: lỗi ở bước nào thì rollback hết, không để xóa dở."""
+    sid = str(submission_id)
+    child_tables = ("capa_action", "complaint_event", "complaint_measurement",
+                    "complaint_root_cause", "taxonomy_suggestion", "supplier_report_token")
+    try:
+        with conn.cursor() as cur:
+            if sid.startswith("legacy:"):
+                cur.execute("select complaint_id, source_submission_id from complaint where complaint_id = %s;",
+                            (sid.split("legacy:", 1)[1],))
+            else:
+                cur.execute("select complaint_id, source_submission_id from complaint where source_submission_id = %s;",
+                            (sid,))
+            found = cur.fetchall()
+            complaint_ids = [r[0] for r in found]
+            submission_ids = {str(r[1]) for r in found if r[1]}
+            if not sid.startswith("legacy:"):
+                submission_ids.add(sid)
+            for cid in complaint_ids:
+                for t in child_tables:
+                    cur.execute(f"delete from {t} where complaint_id = %s;", (cid,))
+                cur.execute("delete from complaint where complaint_id = %s;", (cid,))
+            for sub_id in submission_ids:
+                cur.execute("delete from supplier_submissions where submission_id = %s;", (sub_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def render_delete_card_button(conn, submission_id):
+    """Nút 'Delete this report' ở cuối trang chi tiết, hỏi xác nhận đúng 1 lần rồi xóa vĩnh viễn."""
+    st.markdown("---")
+    st.markdown("#### Danger zone")
+
+    def _do_delete():
+        try:
+            delete_card_permanently(conn, submission_id)
+        except Exception as e:
+            st.error(f"Could not delete: {e}")
+            return
+        st.session_state.selected_submission_id = None
+        st.session_state.current_page = "dashboard"
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
+        st.session_state["_card_deleted_notice"] = True
+        st.rerun()
+
+    if hasattr(st, "dialog"):
+        @st.dialog("Xóa vĩnh viễn?")
+        def _confirm_dialog():
+            st.warning(
+                "Toàn bộ nội dung của thẻ này (thông tin đơn, Defect/RC/CAPA, ảnh/video, lịch sử) sẽ bị xóa "
+                "và biến mất khỏi Dashboard lẫn file Excel tải về. **Không thể hoàn tác.**"
+            )
+            c1, c2 = st.columns(2)
+            if c1.button("Hủy", key=f"del_cancel_{submission_id}", use_container_width=True):
+                st.rerun()
+            if c2.button("Xóa vĩnh viễn", key=f"del_confirm_{submission_id}", type="primary", use_container_width=True):
+                _do_delete()
+
+        if st.button("🗑️ Delete this report", key=f"del_open_{submission_id}"):
+            _confirm_dialog()
+    else:
+        if st.button("🗑️ Delete this report", key=f"del_open_{submission_id}"):
+            st.session_state[f"_del_ask_{submission_id}"] = True
+        if st.session_state.get(f"_del_ask_{submission_id}"):
+            st.warning("Xóa vĩnh viễn thẻ này (cả Dashboard lẫn Excel)? Không thể hoàn tác.")
+            c1, c2 = st.columns(2)
+            if c1.button("Hủy", key=f"del_cancel_{submission_id}"):
+                st.session_state[f"_del_ask_{submission_id}"] = False
+                st.rerun()
+            if c2.button("Xóa vĩnh viễn", key=f"del_confirm_{submission_id}", type="primary"):
+                _do_delete()
+
+
 def suggest_next_code(existing_codes, prefix):
     max_num = 0
     for c in existing_codes:
@@ -2925,6 +3006,7 @@ def render_legacy_complaint_detail_page(conn, complaint_id):
         f"Current status (auto-calculated based on missing data): {badges_html_now}",
         unsafe_allow_html=True,
     )
+    render_delete_card_button(conn, f"legacy:{complaint_id}")
 
 
 def render_submission_detail_page(conn, submission_id):
@@ -3118,6 +3200,8 @@ def render_submission_detail_page(conn, submission_id):
             )
         except Exception as e:
             st.error(f"Could not create PDF: {e}")
+
+    render_delete_card_button(conn, str(submission_id))
 
 
 # ============================================================
@@ -4173,6 +4257,9 @@ if _active_id:
     else:
         render_submission_detail_page(conn, _active_id)
     st.stop()
+
+if st.session_state.pop("_card_deleted_notice", False):
+    st.toast("Đã xóa vĩnh viễn thẻ.", icon="🗑️")
 
 
 # ============================================================
